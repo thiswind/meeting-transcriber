@@ -2360,6 +2360,39 @@ impl AppIvars {
         }
     }
 
+    /// 只替换单条发言的富文本区间，不重设整段文本，从而不触动滚动位置。
+    fn replace_segment_in_place(&self, new_md: &str, seg_ord: usize) -> bool {
+        let Some(tv) = self.stream.get() else {
+            return false;
+        };
+        let Some(storage) = (unsafe { tv.textStorage() }) else {
+            return false;
+        };
+        let old_ranges = self.seg_ranges.borrow().clone();
+        let Some(old_r) = old_ranges.get(seg_ord).cloned() else {
+            return false;
+        };
+        let (new_attr, new_ranges) = render_markdown(new_md);
+        let Some(new_r) = new_ranges.get(seg_ord).cloned() else {
+            return false;
+        };
+        let storage_len = storage.length();
+        if old_r.start >= old_r.end || old_r.end > storage_len || new_r.start >= new_r.end {
+            return false;
+        }
+        let old_len = old_r.end - old_r.start;
+        let new_len = new_r.end - new_r.start;
+        let new_seg = new_attr.attributedSubstringFromRange(NSRange::new(new_r.start, new_len));
+        storage.replaceCharactersInRange_withAttributedString(
+            NSRange::new(old_r.start, old_len),
+            &new_seg,
+        );
+        *self.seg_ranges.borrow_mut() = new_ranges;
+        *self.stream_md.borrow_mut() = Some(new_md.to_string());
+        self.stream_live.borrow_mut().clear();
+        true
+    }
+
     /// 原地刷新成稿内容但保持当前滚动位置（用于单段改说话人等就地编辑）。
     fn set_stream_text_keep_scroll(&self, text: &str, origin: NSPoint) {
         *self.stream_md.borrow_mut() = Some(text.to_string());
@@ -4162,13 +4195,15 @@ impl AppIvars {
                 }
             }
         }
-        let origin = self
-            .stream_scroll
-            .get()
-            .map(|sv| sv.contentView().bounds().origin.clone());
-        match origin {
-            Some(origin) => self.set_stream_text_keep_scroll(&out, origin),
-            None => self.set_stream_text(&out),
+        if !self.replace_segment_in_place(&out, ctx.seg_idx) {
+            let origin = self
+                .stream_scroll
+                .get()
+                .map(|sv| sv.contentView().bounds().origin.clone());
+            match origin {
+                Some(origin) => self.set_stream_text_keep_scroll(&out, origin),
+                None => self.set_stream_text(&out),
+            }
         }
         self.refresh_meeting_meta(&ws);
         self.update_speaker_bar_from_ws(&ws);
