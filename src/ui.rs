@@ -2446,14 +2446,11 @@ impl AppIvars {
         if let Some(p) = self.recent_popup.get() {
             p.setEnabled(interactive && !self.recent_names.borrow().is_empty());
         }
-        let has_final = self
-            .ws
-            .borrow()
-            .as_ref()
-            .map(|w| w.inter_dir().join("07-终稿语音段.json").exists())
-            .unwrap_or(false);
         if let Some(b) = self.speaker_btn.get() {
-            b.setEnabled(matches!(&*phase, Phase::Recording) || (interactive && has_final));
+            b.setEnabled(
+                matches!(&*phase, Phase::Recording)
+                    || (interactive && self.current_has_editable_speakers()),
+            );
         }
 
         // 转写卡片副标题
@@ -3243,29 +3240,30 @@ impl AppIvars {
 
     // ---------------- 录音中改说话人名称 ----------------
 
+    /// 当前加载的会议是否存在可改名的说话人：
+    /// 有管线终稿语音段，或展示用 Markdown 中解析到了说话人标注。
+    fn current_has_editable_speakers(&self) -> bool {
+        let ws_opt = self.ws.borrow();
+        let Some(ws) = ws_opt.as_ref() else {
+            return false;
+        };
+        if ws.inter_dir().join("07-终稿语音段.json").exists() {
+            return true;
+        }
+        let md_path = if ws.md_path().exists() {
+            Some(ws.md_path())
+        } else {
+            Self::find_display_md(&ws.root)
+        };
+        md_path
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| !md_speaker_counts(&t).is_empty())
+            .unwrap_or(false)
+    }
+
     fn open_speaker_dialog(&self) {
         let recording = self.recorder.borrow().is_some();
-        let has_final = self
-            .ws
-            .borrow()
-            .as_ref()
-            .map(|w| w.inter_dir().join("07-终稿语音段.json").exists())
-            .unwrap_or(false);
-        let has_md_speakers = self
-            .ws
-            .borrow()
-            .as_ref()
-            .and_then(|w| {
-                let p = if w.md_path().exists() {
-                    Some(w.md_path())
-                } else {
-                    Self::find_display_md(&w.root)
-                };
-                p.and_then(|p| std::fs::read_to_string(p).ok())
-            })
-            .map(|t| !md_speaker_counts(&t).is_empty())
-            .unwrap_or(false);
-        if !recording && !has_final && !has_md_speakers {
+        if !recording && !self.current_has_editable_speakers() {
             if let Some(sl) = self.speaker_label.get() {
                 sl.setStringValue(&ns("—（尚无会议记录，录音后或打开已有会议可修改）"));
             }
