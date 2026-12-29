@@ -1,5 +1,9 @@
 # Meeting Transcriber · 会议录音智能转写
 
+<p align="center">
+  <img src="assets/icon-1024.png" alt="Meeting Transcriber 应用图标" width="160">
+</p>
+
 macOS 原生桌面会议转写工具：实时录音出初稿，录完后分清说话人、转成文字，结合上下文做保真修正，生成按说话人分段的会议记录。应用本体用 Rust 编写，界面基于 AppKit；语音识别与文本处理调用云端 API，本机只运行一个约 27 MiB 的 CAM++ 说话人嵌入模型，用于跨会议说话人识别与声纹档案库。
 
 ![主界面 · 浅色](screenshots/main-light.png)
