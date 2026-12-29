@@ -1898,12 +1898,14 @@ impl AppIvars {
                 .file_name()
                 .map(|x| x.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if n.starts_with("逐字稿") {
+            if n == "会议记录.md" {
                 0
-            } else if n.contains("纪要") {
+            } else if n.starts_with("逐字稿") {
                 1
-            } else {
+            } else if n.contains("纪要") {
                 2
+            } else {
+                3
             }
         });
         cands.into_iter().next()
