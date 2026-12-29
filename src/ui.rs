@@ -32,14 +32,14 @@ use objc2_app_kit::{
     NSMutableParagraphStyle, NSOpenPanel, NSParagraphStyle, NSParagraphStyleAttributeName,
     NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSSavePanel, NSScrollerStyle, NSScrollView,
     NSSecureTextField, NSShadow, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTextView,
-    NSTitlebarSeparatorStyle, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSTextViewDelegate, NSTextDelegate, NSTitlebarSeparatorStyle, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
-    NSWindowTitleVisibility, NSEvent, NSWorkspace,
+    NSWindowTitleVisibility, NSEvent, NSLinkAttributeName, NSToolTipAttributeName, NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSDate, NSDateFormatter, NSDistributedNotificationCenter, NSMutableAttributedString,
-    NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString,
-    NSTimer, NSURL, NSUserDefaults,
+    NSAttributedStringKey, NSArray, NSDate, NSDateFormatter, NSDistributedNotificationCenter,
+    NSDictionary, NSMutableAttributedString, NSNotification, NSObject, NSObjectProtocol, NSPoint,
+    NSRange, NSRect, NSSize, NSString, NSTimer, NSURL, NSUserDefaults,
 };
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
@@ -144,6 +144,8 @@ struct AppIvars {
     /// 单段改说话人对话框状态
     seg_ctx: RefCell<Option<SegEditCtx>>,
     seg_ids: RefCell<Vec<String>>,
+    /// 说话人下拉菜单当前作用的发言上下文
+    menu_ctx: RefCell<Option<SegEditCtx>>,
     empty_visible: Cell<bool>,
     window: OnceCell<Retained<NSWindow>>,
     settings_window: OnceCell<Retained<NSWindow>>,
@@ -825,12 +827,14 @@ fn speaker_dot_color(name: &str) -> Retained<NSColor> {
 }
 
 /// 单条发言：上行「时间戳 + 彩色圆点 + 说话人」，下行正文。
+/// `link_url` 非空时，说话人名字变成可点击的链接并在名字后显示下拉提示符 `▾`。
 fn push_segment(
     out: &NSMutableAttributedString,
     ts: &str,
     speaker: &str,
     text: &str,
     pending: bool,
+    link_url: Option<&str>,
 ) {
     let dot = speaker_dot_color(speaker);
     let head_para = make_para(2.0, 2.0, 0.0);
@@ -846,7 +850,28 @@ fn push_segment(
         &dot,
         &head_para,
     );
+    let link_start = out.length();
     push_run(out, speaker, &semi, &NSColor::labelColor(), &head_para);
+    if link_url.is_some() {
+        push_run(
+            out,
+            " ▾",
+            &NSFont::systemFontOfSize_weight(10.5, 0.0),
+            &NSColor::tertiaryLabelColor(),
+            &head_para,
+        );
+    }
+    let link_end = out.length();
+    if let Some(url) = link_url {
+        if let Some(ns_url) = NSURL::URLWithString(&ns(url)) {
+            let r = NSRange::new(link_start, link_end - link_start);
+            let tip = ns("点击修改本段说话人");
+            unsafe {
+                out.addAttribute_value_range(NSLinkAttributeName, any_ptr(&*ns_url), r);
+                out.addAttribute_value_range(NSToolTipAttributeName, any_ptr(&*tip), r);
+            }
+        }
+    }
     if pending {
         push_run(
             out,
@@ -873,6 +898,7 @@ fn render_live_lines(lines: &[LiveLine]) -> Retained<NSMutableAttributedString> 
             &l.speaker,
             &l.text,
             l.pending,
+            None,
         );
     }
     out
@@ -972,7 +998,16 @@ fn render_markdown(md: &str) -> (Retained<NSMutableAttributedString>, Vec<SegRan
                 if let Some((speaker, text)) = after.split_once('：').or_else(|| after.split_once(':'))
                 {
                     let start = out.length();
-                    push_segment(&out, ts.trim(), speaker.trim(), text.trim(), false);
+                    let ord = ranges.len();
+                    let link = format!("mtseg://{ord}");
+                    push_segment(
+                        &out,
+                        ts.trim(),
+                        speaker.trim(),
+                        text.trim(),
+                        false,
+                        Some(&link),
+                    );
                     ranges.push(SegRange {
                         start,
                         end: out.length(),
@@ -1137,6 +1172,33 @@ define_class!(
         }
     }
 
+    unsafe impl NSTextDelegate for Delegate {}
+
+    unsafe impl NSTextViewDelegate for Delegate {
+        #[unsafe(method(textView:clickedOnLink:atIndex:))]
+        fn text_view_clicked_on_link_at_index(
+            &self,
+            _text_view: &NSTextView,
+            link: &AnyObject,
+            _char_index: usize,
+        ) -> objc2::runtime::Bool {
+            if let Some(url) = link.downcast_ref::<NSURL>() {
+                if let Some(s) = url.absoluteString() {
+                    let s = s.to_string();
+                    if let Some(rest) = s.strip_prefix("mtseg://") {
+                        if let Ok(ord) = rest.parse::<usize>() {
+                            if let Some(ivars) = self.ivars().app.borrow().as_ref() {
+                                ivars.open_seg_speaker_menu(ord);
+                            }
+                            return objc2::runtime::Bool::YES;
+                        }
+                    }
+                }
+            }
+            objc2::runtime::Bool::NO
+        }
+    }
+
     impl Delegate {
         #[unsafe(method(themeChanged:))]
         fn theme_changed(&self, _notification: &NSNotification) {
@@ -1224,6 +1286,14 @@ define_class!(
         fn on_seg_close(&self, _sender: Option<&AnyObject>) {
             if let Some(ivars) = self.ivars().app.borrow().as_ref() {
                 ivars.close_seg_dialog();
+            }
+        }
+
+        #[unsafe(method(onPickSpeakerMenu:))]
+        fn on_pick_speaker_menu(&self, sender: Option<&NSMenuItem>) {
+            if let Some(ivars) = self.ivars().app.borrow().as_ref() {
+                let tag = sender.map(|s| s.tag()).unwrap_or(-2);
+                ivars.on_seg_menu_pick(tag);
             }
         }
 
@@ -1356,6 +1426,7 @@ impl AppIvars {
             seg_ranges: RefCell::new(Vec::new()),
             seg_ctx: RefCell::new(None),
             seg_ids: RefCell::new(Vec::new()),
+            menu_ctx: RefCell::new(None),
             empty_visible: Cell::new(false),
             window: OnceCell::new(),
             settings_window: OnceCell::new(),
@@ -1608,7 +1679,16 @@ impl AppIvars {
         self.stream_scroll.set(stream_scroll.clone()).ok();
 
         let stream = StreamView::new(mtm, target as *const AnyObject);
-        stream.setToolTip(Some(&ns("双击某一条发言，可单独修改该条发言的说话人")));
+        stream.setToolTip(Some(&ns(
+            "点击说话人名称可从下拉列表修改本段说话人；也可双击任意一条发言",
+        )));
+        // 链接样式交给文本自身的属性（说话人保持正文色、下拉提示符保持次要色）
+        let empty_link_attrs = NSDictionary::<NSAttributedStringKey, AnyObject>::new();
+        unsafe {
+            stream.setLinkTextAttributes(Some(&empty_link_attrs));
+            let text_del: &Delegate = &*(target as *const AnyObject as *const Delegate);
+            stream.setDelegate(Some(ProtocolObject::from_ref(text_del)));
+        }
         stream.setEditable(false);
         stream.setSelectable(true);
         stream.setRichText(true);
@@ -2280,6 +2360,25 @@ impl AppIvars {
         }
     }
 
+    /// 原地刷新成稿内容但保持当前滚动位置（用于单段改说话人等就地编辑）。
+    fn set_stream_text_keep_scroll(&self, text: &str, origin: NSPoint) {
+        *self.stream_md.borrow_mut() = Some(text.to_string());
+        self.stream_live.borrow_mut().clear();
+        self.show_empty_state(false);
+        if let Some(tv) = self.stream.get() {
+            if let Some(storage) = unsafe { tv.textStorage() } {
+                let (attr, ranges) = render_markdown(text);
+                storage.setAttributedString(&attr);
+                *self.seg_ranges.borrow_mut() = ranges;
+            }
+            // 不调用 scrollRangeToVisible（它会异步把视图滚到底部），直接恢复原可见位置
+            if let Some(sv) = self.stream_scroll.get() {
+                let clip = sv.contentView();
+                clip.scrollPoint(origin);
+            }
+        }
+    }
+
     fn clear_stream(&self) {
         *self.stream_md.borrow_mut() = None;
         self.stream_live.borrow_mut().clear();
@@ -2600,10 +2699,10 @@ impl AppIvars {
             let sub = match &*phase {
                 Phase::Recording => "实时转写中",
                 Phase::Finishing { .. } => "正在整理成稿",
-                Phase::Done(_) => "已成稿 · 双击段落可改本段说话人",
+                Phase::Done(_) => "已成稿 · 点击说话人名字可改本段",
                 _ => {
                     if md_ok {
-                        "已成稿 · 双击段落可改本段说话人"
+                        "已成稿 · 点击说话人名字可改本段"
                     } else {
                         ""
                     }
@@ -3897,37 +3996,132 @@ impl AppIvars {
             .get()
             .map(|f| f.stringValue().to_string().trim().to_string())
             .unwrap_or_default();
-        if name.is_empty() {
-            if let Some(r) = self.seg_result.get() {
-                r.setStringValue(&ns("请输入说话人显示名称。"));
+        match self.apply_segment_speaker(&ctx, &name) {
+            Ok(()) => self.close_seg_dialog(),
+            Err(e) => {
+                if let Some(r) = self.seg_result.get() {
+                    r.setStringValue(&ns(&e));
+                }
+            }
+        }
+    }
+
+    /// 打开说话人下拉菜单（点击发言中的说话人名字触发）：列出现有说话人 + 输入新名字入口。
+    fn open_seg_speaker_menu(&self, ord: usize) {
+        let Some(md) = self.stream_md.borrow().clone() else {
+            return;
+        };
+        let ranges = self.seg_ranges.borrow().clone();
+        let Some(r) = ranges.get(ord).cloned() else {
+            return;
+        };
+        let Some(line) = md.lines().nth(r.line) else {
+            return;
+        };
+        let Some((_ts, speaker, _text)) = parse_md_segment_line(line) else {
+            return;
+        };
+        let ctx = SegEditCtx {
+            line: r.line,
+            seg_idx: ord,
+        };
+        *self.menu_ctx.borrow_mut() = Some(ctx);
+        let names: Vec<String> = md_speaker_counts(&md).into_iter().map(|(n, _)| n).collect();
+        *self.seg_ids.borrow_mut() = names.clone();
+        let mtm = self.mtm;
+        let target = self.target();
+        let menu = NSMenu::new(mtm);
+        for (i, n) in names.iter().enumerate() {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &ns(n),
+                    Some(sel!(onPickSpeakerMenu:)),
+                    &ns(""),
+                )
+            };
+            unsafe {
+                item.setTarget(Some(target));
+            }
+            item.setTag(i as isize);
+            if n == &speaker {
+                item.setState(NSControlStateValueOn);
+            }
+            menu.addItem(&item);
+        }
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let custom = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &ns("输入新名字…"),
+                Some(sel!(onPickSpeakerMenu:)),
+                &ns(""),
+            )
+        };
+        unsafe {
+            custom.setTarget(Some(target));
+        }
+        custom.setTag(-1);
+        menu.addItem(&custom);
+        let Some(tv) = self.stream.get() else {
+            return;
+        };
+        let screen_pt = NSEvent::mouseLocation();
+        let win_pt = tv
+            .window()
+            .map(|w| w.convertPointFromScreen(screen_pt))
+            .unwrap_or(screen_pt);
+        let pt = tv.convertPoint_fromView(win_pt, None);
+        menu.popUpMenuPositioningItem_atLocation_inView(None, pt, Some(tv));
+    }
+
+    fn on_seg_menu_pick(&self, tag: isize) {
+        let Some(ctx) = self.menu_ctx.borrow().clone() else {
+            return;
+        };
+        if tag < 0 {
+            // 输入新名字：打开带输入框的对话框
+            if let Some((ts, speaker, text)) = self.segment_info(&ctx) {
+                self.open_seg_dialog(ctx.seg_idx, ctx.line, &ts, &speaker, &text);
             }
             return;
         }
-        let Some(ws) = self.ws.borrow().clone() else {
-            if let Some(r) = self.seg_result.get() {
-                r.setStringValue(&ns("没有可修改的会议。"));
-            }
+        let Some(name) = self.seg_ids.borrow().get(tag as usize).cloned() else {
             return;
+        };
+        if let Err(e) = self.apply_segment_speaker(&ctx, &name) {
+            if let Some((ts, speaker, text)) = self.segment_info(&ctx) {
+                self.open_seg_dialog(ctx.seg_idx, ctx.line, &ts, &speaker, &text);
+            }
+            if let Some(r) = self.seg_result.get() {
+                r.setStringValue(&ns(&format!("修改失败：{e}")));
+            }
+        }
+    }
+
+    fn segment_info(&self, ctx: &SegEditCtx) -> Option<(String, String, String)> {
+        let md = self.stream_md.borrow().clone()?;
+        let line = md.lines().nth(ctx.line)?;
+        parse_md_segment_line(line)
+    }
+
+    /// 把某一条发言的说话人改为 `name`：改写成稿对应行、同步 07 终稿语音段并刷新界面。
+    fn apply_segment_speaker(&self, ctx: &SegEditCtx, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("请输入说话人显示名称。".into());
+        }
+        let Some(ws) = self.ws.borrow().clone() else {
+            return Err("没有可修改的会议。".into());
         };
         let Some(md_path) = (if ws.md_path().exists() {
             Some(ws.md_path())
         } else {
             Self::find_display_md(&ws.root)
         }) else {
-            if let Some(r) = self.seg_result.get() {
-                r.setStringValue(&ns("找不到可修改的成稿文件。"));
-            }
-            return;
+            return Err("找不到可修改的成稿文件。".into());
         };
-        let md = match std::fs::read_to_string(&md_path) {
-            Ok(t) => t,
-            Err(e) => {
-                if let Some(r) = self.seg_result.get() {
-                    r.setStringValue(&ns(&format!("读取成稿失败：{e}")));
-                }
-                return;
-            }
-        };
+        let md = std::fs::read_to_string(&md_path).map_err(|e| format!("读取成稿失败：{e}"))?;
         let mut out = String::with_capacity(md.len() + 16);
         let mut replaced = false;
         for (i, raw) in md.split_inclusive('\n').enumerate() {
@@ -3951,24 +4145,16 @@ impl AppIvars {
             }
         }
         if !replaced {
-            if let Some(r) = self.seg_result.get() {
-                r.setStringValue(&ns("这条发言已发生变化，请重新打开展示稿后再试。"));
-            }
-            return;
+            return Err("这条发言已发生变化，请重新打开展示稿后再试。".into());
         }
-        if let Err(e) = std::fs::write(&md_path, &out) {
-            if let Some(r) = self.seg_result.get() {
-                r.setStringValue(&ns(&format!("写入成稿失败：{e}")));
-            }
-            return;
-        }
+        std::fs::write(&md_path, &out).map_err(|e| format!("写入成稿失败：{e}"))?;
         // 管线会议：同步 07 终稿语音段中对应条目的说话人，保持说话人栏与全局改名一致
         let seg_path = ws.inter_dir().join("07-终稿语音段.json");
         if seg_path.exists() {
             if let Ok(text) = std::fs::read_to_string(&seg_path) {
                 if let Ok(mut segs) = serde_json::from_str::<Vec<segment::Segment>>(&text) {
                     if let Some(s) = segs.get_mut(ctx.seg_idx) {
-                        s.speaker = name.clone();
+                        s.speaker = name.to_string();
                         if let Ok(json) = serde_json::to_string_pretty(&segs) {
                             let _ = std::fs::write(&seg_path, json);
                         }
@@ -3980,13 +4166,13 @@ impl AppIvars {
             .stream_scroll
             .get()
             .map(|sv| sv.contentView().bounds().origin.clone());
-        self.set_stream_text(&out);
-        if let (Some(sv), Some(origin)) = (self.stream_scroll.get(), origin) {
-            sv.contentView().scrollPoint(origin);
+        match origin {
+            Some(origin) => self.set_stream_text_keep_scroll(&out, origin),
+            None => self.set_stream_text(&out),
         }
         self.refresh_meeting_meta(&ws);
         self.update_speaker_bar_from_ws(&ws);
-        self.close_seg_dialog();
+        Ok(())
     }
 
     fn close_seg_dialog(&self) {
