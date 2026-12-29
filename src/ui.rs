@@ -34,7 +34,7 @@ use objc2_app_kit::{
     NSSecureTextField, NSShadow, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTextView,
     NSTitlebarSeparatorStyle, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
-    NSWindowTitleVisibility, NSWorkspace,
+    NSWindowTitleVisibility, NSEvent, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSDate, NSDateFormatter, NSDistributedNotificationCenter, NSMutableAttributedString,
@@ -102,6 +102,21 @@ struct LiveLine {
     pending: bool,
 }
 
+/// 成稿渲染中一条发言在属性字符串里的字符区间，以及对应的 Markdown 原始行号。
+#[derive(Clone, Debug)]
+struct SegRange {
+    start: usize,
+    end: usize,
+    line: usize,
+}
+
+/// 单段改说话人对话框当前编辑的上下文：Markdown 行号与发言序号（对应 07 终稿语音段下标）。
+#[derive(Clone, Debug)]
+struct SegEditCtx {
+    line: usize,
+    seg_idx: usize,
+}
+
 struct AppIvars {
     mtm: MainThreadMarker,
     target_ptr: Cell<*const AnyObject>,
@@ -124,6 +139,11 @@ struct AppIvars {
     /// 发言流当前展示的来源（Markdown 成稿或实时行），外观切换时据此重排富文本
     stream_md: RefCell<Option<String>>,
     stream_live: RefCell<Vec<LiveLine>>,
+    /// 成稿模式下每条发言在文本中的字符区间（用于双击定位到具体发言）
+    seg_ranges: RefCell<Vec<SegRange>>,
+    /// 单段改说话人对话框状态
+    seg_ctx: RefCell<Option<SegEditCtx>>,
+    seg_ids: RefCell<Vec<String>>,
     empty_visible: Cell<bool>,
     window: OnceCell<Retained<NSWindow>>,
     settings_window: OnceCell<Retained<NSWindow>>,
@@ -162,7 +182,7 @@ struct AppIvars {
     trans_title: OnceCell<Retained<NSTextField>>,
     trans_sub: OnceCell<Retained<NSTextField>>,
     hairline: OnceCell<Retained<ShapeView>>,
-    stream: OnceCell<Retained<NSTextView>>,
+    stream: OnceCell<Retained<StreamView>>,
     stream_scroll: OnceCell<Retained<NSScrollView>>,
     empty_icon: OnceCell<Retained<NSImageView>>,
     empty_title: OnceCell<Retained<NSTextField>>,
@@ -184,6 +204,13 @@ struct AppIvars {
     spk_field: OnceCell<Retained<NSTextField>>,
     spk_result: OnceCell<Retained<NSTextField>>,
     spk_ids: RefCell<Vec<String>>,
+    // 单段改说话人对话框
+    seg_window: OnceCell<Retained<NSWindow>>,
+    seg_popup: OnceCell<Retained<NSPopUpButton>>,
+    seg_field: OnceCell<Retained<NSTextField>>,
+    seg_preview: OnceCell<Retained<NSTextField>>,
+    seg_excerpt: OnceCell<Retained<NSTextField>>,
+    seg_result: OnceCell<Retained<NSTextField>>,
     // 设置窗口
     cfg_asr_base: OnceCell<Retained<NSTextField>>,
     cfg_asr_key: OnceCell<Retained<NSSecureTextField>>,
@@ -314,6 +341,53 @@ impl ShapeView {
         self.ivars().border.replace(color.map(|c| (c, alpha)));
         self.ivars().border_width.set(width);
         self.setNeedsDisplay(true);
+    }
+}
+
+#[derive(Default)]
+struct StreamIvars {
+    target: Cell<*const AnyObject>,
+}
+
+define_class!(
+    // SAFETY: NSTextView 子类；只在主线程创建与使用。
+    #[unsafe(super = NSTextView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = StreamIvars]
+    struct StreamView;
+
+    unsafe impl NSObjectProtocol for StreamView {}
+
+    impl StreamView {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            // 双击任意一条发言：把字符位置交给应用，弹出「修改本段说话人」。
+            if event.clickCount() == 2 {
+                let pt = self.convertPoint_fromView(event.locationInWindow(), None);
+                let idx = self.characterIndexForInsertionAtPoint(pt);
+                let target = self.ivars().target.get();
+                if !target.is_null() {
+                    unsafe {
+                        let _: () = msg_send![target, onStreamDoubleClick: idx as isize];
+                    }
+                    return;
+                }
+            }
+            unsafe {
+                let _: () = msg_send![super(self), mouseDown: event];
+            }
+        }
+    }
+);
+
+impl StreamView {
+    fn new(mtm: MainThreadMarker, target: *const AnyObject) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(StreamIvars {
+            target: Cell::new(target),
+        });
+        unsafe {
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0))]
+        }
     }
 }
 
@@ -848,11 +922,13 @@ fn push_inline(
     push_run(out, &plain, &plain_font, color, para);
 }
 
-fn render_markdown(md: &str) -> Retained<NSMutableAttributedString> {
+fn render_markdown(md: &str) -> (Retained<NSMutableAttributedString>, Vec<SegRange>) {
     let out = empty_attr();
+    let mut ranges: Vec<SegRange> = Vec::new();
     let lines: Vec<&str> = md.lines().collect();
     let mut i = 0usize;
     while i < lines.len() {
+        let cur_line = i;
         let trimmed = lines[i].trim();
         i += 1;
         if trimmed.is_empty() {
@@ -895,7 +971,13 @@ fn render_markdown(md: &str) -> Retained<NSMutableAttributedString> {
                 let after = after.trim_start();
                 if let Some((speaker, text)) = after.split_once('：').or_else(|| after.split_once(':'))
                 {
+                    let start = out.length();
                     push_segment(&out, ts.trim(), speaker.trim(), text.trim(), false);
+                    ranges.push(SegRange {
+                        start,
+                        end: out.length(),
+                        line: cur_line,
+                    });
                     continue;
                 }
             }
@@ -933,7 +1015,22 @@ fn render_markdown(md: &str) -> Retained<NSMutableAttributedString> {
             &para,
         );
     }
-    out
+    (out, ranges)
+}
+
+/// 解析管线格式的发言行：`- **00:00:01** 说话人：正文`。
+fn parse_md_segment_line(line: &str) -> Option<(String, String, String)> {
+    let t = line.trim();
+    let rest = t.strip_prefix("- **")?;
+    let (ts, after) = rest.split_once("**")?;
+    let after = after.trim_start();
+    let (speaker, text) = after.split_once('：').or_else(|| after.split_once(':'))?;
+    let ts = ts.trim();
+    let speaker = speaker.trim();
+    if ts.is_empty() || speaker.is_empty() {
+        return None;
+    }
+    Some((ts.to_string(), speaker.to_string(), text.trim().to_string()))
 }
 
 /// 从展示用 Markdown 中统计说话人出现次数。
@@ -1102,6 +1199,34 @@ define_class!(
             }
         }
 
+        #[unsafe(method(onStreamDoubleClick:))]
+        fn on_stream_double_click(&self, idx: isize) {
+            if let Some(ivars) = self.ivars().app.borrow().as_ref() {
+                ivars.on_stream_double_click(idx.max(0) as usize);
+            }
+        }
+
+        #[unsafe(method(onSegPick:))]
+        fn on_seg_pick(&self, _sender: Option<&AnyObject>) {
+            if let Some(ivars) = self.ivars().app.borrow().as_ref() {
+                ivars.on_seg_pick();
+            }
+        }
+
+        #[unsafe(method(onSegApply:))]
+        fn on_seg_apply(&self, _sender: Option<&AnyObject>) {
+            if let Some(ivars) = self.ivars().app.borrow().as_ref() {
+                ivars.on_seg_apply();
+            }
+        }
+
+        #[unsafe(method(onSegClose:))]
+        fn on_seg_close(&self, _sender: Option<&AnyObject>) {
+            if let Some(ivars) = self.ivars().app.borrow().as_ref() {
+                ivars.close_seg_dialog();
+            }
+        }
+
         #[unsafe(method(onOpenRecord:))]
         fn on_open_record(&self, _sender: Option<&AnyObject>) {
             if let Some(ivars) = self.ivars().app.borrow().as_ref() {
@@ -1228,6 +1353,9 @@ impl AppIvars {
             stage_hint: RefCell::new(None),
             stream_md: RefCell::new(None),
             stream_live: RefCell::new(Vec::new()),
+            seg_ranges: RefCell::new(Vec::new()),
+            seg_ctx: RefCell::new(None),
+            seg_ids: RefCell::new(Vec::new()),
             empty_visible: Cell::new(false),
             window: OnceCell::new(),
             settings_window: OnceCell::new(),
@@ -1281,6 +1409,12 @@ impl AppIvars {
             spk_field: OnceCell::new(),
             spk_result: OnceCell::new(),
             spk_ids: RefCell::new(Vec::new()),
+            seg_window: OnceCell::new(),
+            seg_popup: OnceCell::new(),
+            seg_field: OnceCell::new(),
+            seg_preview: OnceCell::new(),
+            seg_excerpt: OnceCell::new(),
+            seg_result: OnceCell::new(),
             cfg_asr_base: OnceCell::new(),
             cfg_asr_key: OnceCell::new(),
             cfg_asr_model: OnceCell::new(),
@@ -1473,7 +1607,8 @@ impl AppIvars {
         trans_card.addSubview(&stream_scroll);
         self.stream_scroll.set(stream_scroll.clone()).ok();
 
-        let stream = NSTextView::new(mtm);
+        let stream = StreamView::new(mtm, target as *const AnyObject);
+        stream.setToolTip(Some(&ns("双击某一条发言，可单独修改该条发言的说话人")));
         stream.setEditable(false);
         stream.setSelectable(true);
         stream.setRichText(true);
@@ -2137,8 +2272,9 @@ impl AppIvars {
         self.show_empty_state(false);
         if let Some(tv) = self.stream.get() {
             if let Some(storage) = unsafe { tv.textStorage() } {
-                let attr = render_markdown(text);
+                let (attr, ranges) = render_markdown(text);
                 storage.setAttributedString(&attr);
+                *self.seg_ranges.borrow_mut() = ranges;
             }
             self.scroll_stream_to_bottom();
         }
@@ -2147,6 +2283,7 @@ impl AppIvars {
     fn clear_stream(&self) {
         *self.stream_md.borrow_mut() = None;
         self.stream_live.borrow_mut().clear();
+        self.seg_ranges.borrow_mut().clear();
         self.show_empty_state(false);
         if let Some(tv) = self.stream.get() {
             if let Some(storage) = unsafe { tv.textStorage() } {
@@ -2174,8 +2311,11 @@ impl AppIvars {
             if let Some(storage) = unsafe { tv.textStorage() } {
                 let attr = if let Some(text) = md {
                     keep_bottom = false;
-                    render_markdown(&text)
+                    let (a, ranges) = render_markdown(&text);
+                    *self.seg_ranges.borrow_mut() = ranges;
+                    a
                 } else {
+                    self.seg_ranges.borrow_mut().clear();
                     render_live_lines(&live)
                 };
                 storage.setAttributedString(&attr);
@@ -2460,10 +2600,10 @@ impl AppIvars {
             let sub = match &*phase {
                 Phase::Recording => "实时转写中",
                 Phase::Finishing { .. } => "正在整理成稿",
-                Phase::Done(_) => "已成稿",
+                Phase::Done(_) => "已成稿 · 双击段落可改本段说话人",
                 _ => {
                     if md_ok {
-                        "已成稿"
+                        "已成稿 · 双击段落可改本段说话人"
                     } else {
                         ""
                     }
@@ -3555,6 +3695,303 @@ impl AppIvars {
 
     fn close_speaker_dialog(&self) {
         if let Some(w) = self.spk_window.get() {
+            unsafe {
+                w.performClose(None);
+            }
+        }
+    }
+
+    // ---------------- 单条发言改说话人 ----------------
+
+    fn on_stream_double_click(&self, idx: usize) {
+        let Some(md) = self.stream_md.borrow().clone() else {
+            return;
+        };
+        let ranges = self.seg_ranges.borrow().clone();
+        let Some((ord, r)) = ranges
+            .iter()
+            .enumerate()
+            .find(|(_, r)| idx >= r.start && idx < r.end)
+            .map(|(i, r)| (i, r.clone()))
+        else {
+            return;
+        };
+        let Some(line) = md.lines().nth(r.line) else {
+            return;
+        };
+        let Some((ts, speaker, text)) = parse_md_segment_line(line) else {
+            return;
+        };
+        self.open_seg_dialog(ord, r.line, &ts, &speaker, &text);
+    }
+
+    fn fill_seg_dialog(&self, ts: &str, speaker: &str, text: &str) {
+        if let Some(p) = self.seg_preview.get() {
+            p.setStringValue(&ns(&format!("{ts}  ·  当前说话人：{speaker}")));
+        }
+        if let Some(e) = self.seg_excerpt.get() {
+            let mut excerpt: String = text.chars().take(110).collect();
+            if text.chars().count() > 110 {
+                excerpt.push('…');
+            }
+            e.setStringValue(&ns(&excerpt));
+        }
+        // 候选说话人取当前成稿里出现过的名字
+        let mut names: Vec<String> = Vec::new();
+        if let Some(ws) = self.ws.borrow().as_ref() {
+            let md_path = if ws.md_path().exists() {
+                Some(ws.md_path())
+            } else {
+                Self::find_display_md(&ws.root)
+            };
+            if let Some(p) = md_path {
+                if let Ok(md) = std::fs::read_to_string(p) {
+                    for (n, _) in md_speaker_counts(&md) {
+                        names.push(n);
+                    }
+                }
+            }
+        }
+        if names.is_empty() {
+            names.push(speaker.to_string());
+        }
+        *self.seg_ids.borrow_mut() = names.clone();
+        if let Some(p) = self.seg_popup.get() {
+            p.removeAllItems();
+            for n in &names {
+                p.addItemWithTitle(&ns(n));
+            }
+            if let Some(i) = names.iter().position(|n| n == speaker) {
+                p.selectItemAtIndex(i as isize);
+            } else {
+                p.selectItemAtIndex(0);
+            }
+        }
+        if let Some(f) = self.seg_field.get() {
+            f.setStringValue(&ns(speaker));
+        }
+        if let Some(r) = self.seg_result.get() {
+            r.setStringValue(&ns(""));
+        }
+    }
+
+    fn open_seg_dialog(&self, seg_idx: usize, line: usize, ts: &str, speaker: &str, text: &str) {
+        *self.seg_ctx.borrow_mut() = Some(SegEditCtx { line, seg_idx });
+        let mtm = self.mtm;
+        if let Some(w) = self.seg_window.get() {
+            self.fill_seg_dialog(ts, speaker, text);
+            w.makeKeyAndOrderFront(None);
+            unsafe {
+                NSApplication::sharedApplication(mtm).activate();
+            }
+            return;
+        }
+        let w_px = 600.0;
+        let h_px = 372.0;
+        let (win, root) = make_frosted_window(mtm, "修改本段说话人", w_px, h_px, false);
+        let target = self.target();
+
+        let title = label(mtm, "修改本段说话人", 17.0, 0.3, &NSColor::labelColor());
+        title.setFrame(frame(88.0, 15.0, 300.0, 24.0, h_px));
+        root.addSubview(&title);
+
+        let hint = NSTextField::wrappingLabelWithString(
+            &ns("只修改这一条发言的说话人，不影响其他段落；在正文中双击其他发言可逐条修改。"),
+            mtm,
+        );
+        hint.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, 0.0)));
+        hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        hint.setFrame(frame(24.0, 48.0, w_px - 48.0, 34.0, h_px));
+        root.addSubview(&hint);
+
+        let card = make_card(mtm);
+        card.setFrame(frame(24.0, 92.0, w_px - 48.0, 176.0, h_px));
+        root.addSubview(&card);
+
+        let preview = label(mtm, "", 13.0, 0.25, &NSColor::labelColor());
+        preview.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        preview.setFrame(frame(20.0, 16.0, w_px - 48.0 - 40.0, 20.0, 176.0));
+        card.addSubview(&preview);
+        self.seg_preview.set(preview).ok();
+
+        let excerpt = NSTextField::wrappingLabelWithString(&ns(""), mtm);
+        excerpt.setFont(Some(&NSFont::systemFontOfSize_weight(12.5, 0.0)));
+        excerpt.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        excerpt.setFrame(frame(20.0, 40.0, w_px - 48.0 - 40.0, 42.0, 176.0));
+        card.addSubview(&excerpt);
+        self.seg_excerpt.set(excerpt).ok();
+
+        let l1 = label(mtm, "说话人", 13.0, 0.0, &NSColor::labelColor());
+        l1.setFrame(frame(20.0, 98.0, 80.0, 20.0, 176.0));
+        card.addSubview(&l1);
+
+        let popup = NSPopUpButton::new(mtm);
+        popup.setFrame(frame(104.0, 94.0, w_px - 48.0 - 124.0, 28.0, 176.0));
+        unsafe {
+            popup.setTarget(Some(target));
+            popup.setAction(Some(sel!(onSegPick:)));
+        }
+        card.addSubview(&popup);
+        self.seg_popup.set(popup).ok();
+
+        let l2 = label(mtm, "显示名称", 13.0, 0.0, &NSColor::labelColor());
+        l2.setFrame(frame(20.0, 136.0, 80.0, 20.0, 176.0));
+        card.addSubview(&l2);
+
+        let field = make_field(mtm);
+        field.setFrame(frame(104.0, 132.0, w_px - 48.0 - 124.0, 28.0, 176.0));
+        field.setPlaceholderString(Some(&ns("输入或选择说话人名称")));
+        card.addSubview(&field);
+        self.seg_field.set(field).ok();
+
+        let result = label(mtm, "", 12.0, 0.0, &NSColor::systemRedColor());
+        result.setFrame(frame(24.0, 278.0, w_px - 48.0, 20.0, h_px));
+        root.addSubview(&result);
+        self.seg_result.set(result).ok();
+
+        let cancel_btn = make_button(mtm, "取消", target, sel!(onSegClose:), true);
+        cancel_btn.setFrame(frame(
+            w_px - 24.0 - 92.0 - 10.0 - 84.0,
+            h_px - 20.0 - 32.0,
+            84.0,
+            32.0,
+            h_px,
+        ));
+        root.addSubview(&cancel_btn);
+
+        let apply_btn = make_button(mtm, "确定", target, sel!(onSegApply:), true);
+        apply_btn.setBezelColor(Some(&NSColor::systemIndigoColor()));
+        apply_btn.setFrame(frame(w_px - 24.0 - 92.0, h_px - 20.0 - 32.0, 92.0, 32.0, h_px));
+        root.addSubview(&apply_btn);
+
+        self.seg_window.set(win.clone()).ok();
+        self.fill_seg_dialog(ts, speaker, text);
+        win.makeKeyAndOrderFront(None);
+        unsafe {
+            NSApplication::sharedApplication(mtm).activate();
+        }
+    }
+
+    fn on_seg_pick(&self) {
+        let idx = self
+            .seg_popup
+            .get()
+            .map(|p| p.indexOfSelectedItem())
+            .unwrap_or(-1);
+        if idx < 0 {
+            return;
+        }
+        if let Some(name) = self.seg_ids.borrow().get(idx as usize).cloned() {
+            if let Some(f) = self.seg_field.get() {
+                f.setStringValue(&ns(&name));
+            }
+        }
+    }
+
+    fn on_seg_apply(&self) {
+        let Some(ctx) = self.seg_ctx.borrow().clone() else {
+            return;
+        };
+        let name = self
+            .seg_field
+            .get()
+            .map(|f| f.stringValue().to_string().trim().to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            if let Some(r) = self.seg_result.get() {
+                r.setStringValue(&ns("请输入说话人显示名称。"));
+            }
+            return;
+        }
+        let Some(ws) = self.ws.borrow().clone() else {
+            if let Some(r) = self.seg_result.get() {
+                r.setStringValue(&ns("没有可修改的会议。"));
+            }
+            return;
+        };
+        let Some(md_path) = (if ws.md_path().exists() {
+            Some(ws.md_path())
+        } else {
+            Self::find_display_md(&ws.root)
+        }) else {
+            if let Some(r) = self.seg_result.get() {
+                r.setStringValue(&ns("找不到可修改的成稿文件。"));
+            }
+            return;
+        };
+        let md = match std::fs::read_to_string(&md_path) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(r) = self.seg_result.get() {
+                    r.setStringValue(&ns(&format!("读取成稿失败：{e}")));
+                }
+                return;
+            }
+        };
+        let mut out = String::with_capacity(md.len() + 16);
+        let mut replaced = false;
+        for (i, raw) in md.split_inclusive('\n').enumerate() {
+            if i != ctx.line {
+                out.push_str(raw);
+                continue;
+            }
+            let ending = if raw.ends_with("\r\n") {
+                "\r\n"
+            } else if raw.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            let bare = raw.trim_end_matches(['\r', '\n']);
+            if let Some((ts, _spk, text)) = parse_md_segment_line(bare) {
+                out.push_str(&format!("- **{ts}** {name}：{text}{ending}"));
+                replaced = true;
+            } else {
+                out.push_str(raw);
+            }
+        }
+        if !replaced {
+            if let Some(r) = self.seg_result.get() {
+                r.setStringValue(&ns("这条发言已发生变化，请重新打开展示稿后再试。"));
+            }
+            return;
+        }
+        if let Err(e) = std::fs::write(&md_path, &out) {
+            if let Some(r) = self.seg_result.get() {
+                r.setStringValue(&ns(&format!("写入成稿失败：{e}")));
+            }
+            return;
+        }
+        // 管线会议：同步 07 终稿语音段中对应条目的说话人，保持说话人栏与全局改名一致
+        let seg_path = ws.inter_dir().join("07-终稿语音段.json");
+        if seg_path.exists() {
+            if let Ok(text) = std::fs::read_to_string(&seg_path) {
+                if let Ok(mut segs) = serde_json::from_str::<Vec<segment::Segment>>(&text) {
+                    if let Some(s) = segs.get_mut(ctx.seg_idx) {
+                        s.speaker = name.clone();
+                        if let Ok(json) = serde_json::to_string_pretty(&segs) {
+                            let _ = std::fs::write(&seg_path, json);
+                        }
+                    }
+                }
+            }
+        }
+        let origin = self
+            .stream_scroll
+            .get()
+            .map(|sv| sv.contentView().bounds().origin.clone());
+        self.set_stream_text(&out);
+        if let (Some(sv), Some(origin)) = (self.stream_scroll.get(), origin) {
+            sv.contentView().scrollPoint(origin);
+        }
+        self.refresh_meeting_meta(&ws);
+        self.update_speaker_bar_from_ws(&ws);
+        self.close_seg_dialog();
+    }
+
+    fn close_seg_dialog(&self) {
+        *self.seg_ctx.borrow_mut() = None;
+        if let Some(w) = self.seg_window.get() {
             unsafe {
                 w.performClose(None);
             }
