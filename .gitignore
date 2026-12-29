@@ -1,0 +1,9 @@
+.DS_Store
+# Rust 构建产物
+target/
+# 打包产物
+dist/
+# 开发用真实会议录音与逐字稿，体积大且含真实内容，不入库
+dev-data/
+.trae-html-share-packages/
+# 本机生成的密钥默认值（build.rs 输出到 OUT_DIR，不落仓库）
